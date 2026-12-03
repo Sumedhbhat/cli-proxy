@@ -2,13 +2,14 @@ import { Context, Effect, Layer, Redacted, Schema } from "effect";
 import { normalizeQuota } from "./quota.ts";
 import { claudeUserAgent, defaultClaudeBinary } from "./claude-version.ts";
 import { AppConfig } from "./config.ts";
-import { EngineError, JsonObject, record } from "./domain.ts";
-import type { Account, QuotaAccount } from "./domain.ts";
+import { EngineError, JsonObject, record, records } from "./domain.ts";
+import type { Account, QuotaAccount, RoutingCooldown } from "./domain.ts";
 
 export interface RequestOptions {
   readonly method?: string;
   readonly body?: unknown;
   readonly timeoutMs?: number;
+  readonly version?: "v0" | "v8";
 }
 export interface EngineOptions {
   readonly url: string;
@@ -38,6 +39,38 @@ const ApiCall = Schema.Struct({
   status_code: Schema.Number,
   body: Schema.Unknown,
 });
+const routingCooldowns = (file: typeof AuthFile.Type) => {
+  const index = file.auth_index;
+  // Dashboard IDs can fall back to a filename or engine ID. Neither is an auth index.
+  if (
+    index === undefined ||
+    String(index).trim() !== String(index) ||
+    String(index) === "" ||
+    !Array.isArray(file.cooldowns)
+  )
+    return undefined;
+  const cooldowns: RoutingCooldown[] = [];
+  for (const entry of records(file.cooldowns)) {
+    const { scope, model_key, reason, retry_at } = entry;
+    if (
+      (scope !== "credential" && scope !== "model") ||
+      typeof reason !== "string" ||
+      typeof retry_at !== "string" ||
+      !Number.isFinite(Date.parse(retry_at))
+    )
+      return undefined;
+    cooldowns.push({
+      scope,
+      model:
+        scope === "model" && typeof model_key === "string"
+          ? model_key
+          : undefined,
+      reason,
+      retryAt: retry_at,
+    });
+  }
+  return cooldowns;
+};
 
 // Tokens remain in CLIProxyAPI. Only the engine can substitute $TOKEN$.
 export const makeEngine = Effect.fn("Engine.make")(function* (
@@ -51,12 +84,17 @@ export const makeEngine = Effect.fn("Engine.make")(function* (
   );
   const request = Effect.fn("Engine.request")(function* (
     path: string,
-    { method = "GET", body, timeoutMs = 20000 }: RequestOptions = {},
+    {
+      method = "GET",
+      body,
+      timeoutMs = 20000,
+      version = "v0",
+    }: RequestOptions = {},
   ) {
     // Timeout covers headers AND body; interruption aborts fetch and body consumption.
     return yield* Effect.tryPromise({
       try: async (signal) => {
-        const response = await fetch(`${url}/v0/management/${path}`, {
+        const response = await fetch(`${url}/${version}/management/${path}`, {
           method,
           headers: {
             Authorization: `Bearer ${Redacted.value(key)}`,
@@ -120,6 +158,7 @@ export const makeEngine = Effect.fn("Engine.make")(function* (
       plan: String(a.plan_type || ""),
       success: Number.isFinite(Number(a.success)) ? Number(a.success) : 0,
       failed: Number.isFinite(Number(a.failed)) ? Number(a.failed) : 0,
+      routingCooldowns: routingCooldowns(a),
       quota: null,
       quotaError: null,
     }));

@@ -24,6 +24,13 @@ export const Quota = Schema.Struct({
   plan: Schema.NullOr(Schema.String),
 });
 export type Quota = typeof Quota.Type;
+export const RoutingCooldown = Schema.Struct({
+  scope: Schema.Literals(["credential", "model"]),
+  model: Schema.optional(Schema.String),
+  reason: Schema.String,
+  retryAt: Schema.String,
+});
+export type RoutingCooldown = typeof RoutingCooldown.Type;
 export const Account = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
@@ -38,6 +45,7 @@ export const Account = Schema.Struct({
   plan: Schema.String,
   success: Schema.Number,
   failed: Schema.Number,
+  routingCooldowns: Schema.optional(Schema.Array(RoutingCooldown)),
   quota: Schema.NullOr(Quota),
   quotaError: Schema.NullOr(Schema.String),
 });
