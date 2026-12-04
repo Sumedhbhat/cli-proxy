@@ -132,6 +132,19 @@ test(
     usageExhausted = true;
     assert.equal((await clear({ id: "cooled" })).status, 409);
     assert.deepEqual(resets, []);
+    const { main: exhaustedDashboard } = await renderDashboard(
+      t,
+      await state(),
+    );
+    const exhaustedRow = exhaustedDashboard.innerHTML
+      .match(/<article class="account-row">[^]*?<\/article>/g)
+      ?.find((row) => row.includes('data-id="cooled"'));
+    assert.ok(exhaustedRow);
+    assert.match(exhaustedRow, /Local routing cooldown/);
+    assert.doesNotMatch(
+      exhaustedRow,
+      /Claude reports quota remaining|Clear local cooldown/,
+    );
 
     usageExhausted = false;
     const results = await Promise.all([

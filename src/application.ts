@@ -312,6 +312,12 @@ export const makeApplication = Effect.gen(function* () {
               }),
           ),
         );
+        yield* update((s) => ({
+          ...s,
+          accounts: s.accounts.map((a) =>
+            a.id === id ? { ...a, quota, quotaError: null } : a,
+          ),
+        }));
         if (!hasReportedClaudeQuota({ ...account, quota }))
           return yield* new InputError({
             status: 409,
@@ -347,9 +353,7 @@ export const makeApplication = Effect.gen(function* () {
         yield* update((s) => ({
           ...s,
           accounts: s.accounts.map((a) =>
-            a.id === id
-              ? { ...a, quota, quotaError: null, routingCooldowns: [] }
-              : a,
+            a.id === id ? { ...a, routingCooldowns: [] } : a,
           ),
         }));
         yield* log(
