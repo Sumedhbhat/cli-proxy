@@ -33,6 +33,7 @@ import { DevicesLive } from "./devices.ts";
 import { makeUsageApi } from "./usage-api.ts";
 
 const RefreshInput = Schema.Struct({ id: Schema.optional(Schema.String) });
+const ClearCooldownInput = Schema.Struct({ id: Schema.String });
 const SettingsInput = Schema.Struct({ scheduler: Schema.Boolean });
 const AccountInput = Schema.Struct({
   id: Schema.String,
@@ -173,6 +174,12 @@ export const serve = Effect.gen(function* () {
       if (path === "/api/account" && req.method === "PATCH") {
         const data = yield* decodeBody(req, AccountInput);
         yield* app.setDisabled(data.id, data.disabled);
+        json(res, 200, { ok: true });
+        return;
+      }
+      if (path === "/api/account/cooldown/reset" && req.method === "POST") {
+        const { id } = yield* decodeBody(req, ClearCooldownInput);
+        yield* app.clearRoutingCooldown(id);
         json(res, 200, { ok: true });
         return;
       }

@@ -7,7 +7,11 @@ import { Storage } from "./storage.ts";
 import { demoAccounts } from "./demo.ts";
 import { rankAccounts } from "./quota.ts";
 import { codexUsageLimit } from "./codex-limit.ts";
-import { InputError, message, record } from "./domain.ts";
+import {
+  hasRecoverableCooldown,
+  hasReportedClaudeQuota,
+} from "./routing-cooldown.ts";
+import { EngineError, InputError, message, record } from "./domain.ts";
 import type { Account, DashboardState, Event, JsonObject } from "./domain.ts";
 
 export const makeApplication = Effect.gen(function* () {
@@ -279,6 +283,85 @@ export const makeApplication = Effect.gen(function* () {
         );
       }),
     );
+  const clearRoutingCooldown = (id: string) =>
+    mutations.withPermit(
+      Effect.gen(function* () {
+        const s = yield* Ref.get(state);
+        const [account, duplicate] = s.accounts.filter((a) => a.id === id);
+        const inactive = new InputError({
+          status: 409,
+          message:
+            "No eligible local quota cooldown for this account. Refresh quota and try again.",
+        });
+        if (
+          config.demo ||
+          !s.connected ||
+          !account ||
+          duplicate ||
+          !hasRecoverableCooldown(account)
+        )
+          return yield* inactive;
+
+        const quota = yield* engine.quota(account).pipe(
+          Effect.mapError(
+            () =>
+              new InputError({
+                status: 502,
+                message:
+                  "Could not verify current Claude quota. Refresh quota and try again.",
+              }),
+          ),
+        );
+        yield* update((s) => ({
+          ...s,
+          accounts: s.accounts.map((a) =>
+            a.id === id ? { ...a, quota, quotaError: null } : a,
+          ),
+        }));
+        if (!hasReportedClaudeQuota({ ...account, quota }))
+          return yield* new InputError({
+            status: 409,
+            message:
+              "Claude must report remaining short-window and weekly quota to clear the local cooldown.",
+          });
+
+        // Recheck after the upstream read so that stale dashboard data cannot authorize a reset.
+        const [current, other] = (yield* engine.accounts()).filter(
+          (a) => a.id === id,
+        );
+        if (
+          !current ||
+          other ||
+          current.name !== account.name ||
+          !hasRecoverableCooldown(current)
+        )
+          return yield* inactive;
+
+        yield* invalidateRefreshCoverage;
+        const result = record(
+          yield* engine.request("routing/cooldown/reset", {
+            version: "v8",
+            method: "POST",
+            body: { auth_index: current.id },
+          }),
+        );
+        if (result.status !== "ok" || result.auth_index !== current.id)
+          return yield* new EngineError({
+            message: "Unexpected routing cooldown reset response",
+          });
+
+        yield* update((s) => ({
+          ...s,
+          accounts: s.accounts.map((a) =>
+            a.id === id ? { ...a, routingCooldowns: [] } : a,
+          ),
+        }));
+        yield* log(
+          "routing",
+          "Cleared local routing cooldown for one Claude credential",
+        );
+      }),
+    );
   const importAccount = Effect.fn("Application.importAccount")(function* (
     name: string,
     credential: JsonObject,
@@ -329,6 +412,7 @@ export const makeApplication = Effect.gen(function* () {
     refresh,
     setScheduler,
     setDisabled,
+    clearRoutingCooldown,
     importAccount,
     oauthStatus,
     codexLimit,

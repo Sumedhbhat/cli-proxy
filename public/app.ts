@@ -10,6 +10,11 @@ import {
 import { DashboardState, JsonObject, message, record } from "../src/domain.ts";
 import type { Account, QuotaWindow } from "../src/domain.ts";
 import { shortWindow, weeklyWindow } from "../src/quota.ts";
+import {
+  activeRoutingCooldowns,
+  hasRecoverableCooldown,
+  hasReportedClaudeQuota,
+} from "../src/routing-cooldown.ts";
 import { usagePage, usageQuery, usageView } from "./usage.ts";
 import type { Report, UsageView } from "./usage.ts";
 declare global {
@@ -340,6 +345,18 @@ function accountResets(account: Account) {
       : "")
   );
 }
+function routingCooldownDetails(account: Account) {
+  const cooldowns = activeRoutingCooldowns(account);
+  if (!cooldowns.length) return "";
+  const quotaAvailable =
+    !account.quotaError && fresh(account) && hasReportedClaudeQuota(account);
+  const canClear =
+    !state.demo &&
+    state.connected &&
+    quotaAvailable &&
+    hasRecoverableCooldown(account);
+  return `<div class="routing-cooldown"><strong>Local routing cooldown</strong>${cooldowns.map(({ scope, model, reason, retryAt }) => `<div>${esc(scope === "credential" ? "All models" : model || "Model")} · ${esc(reason.replaceAll("_", " "))} · until ${esc(date(retryAt))}</div>`).join("")}${quotaAvailable ? "<div>Claude reports quota remaining.</div>" : ""}${canClear ? `<button class="button small" data-action="clear-cooldown" data-id="${esc(account.id)}" ${busy ? "disabled" : ""}>Clear local cooldown</button>` : ""}</div>`;
+}
 function rows(accounts: ReadonlyArray<Account>, manage = false) {
   const limits = accounts.map((account) => ({
     account,
@@ -365,7 +382,7 @@ function rows(accounts: ReadonlyArray<Account>, manage = false) {
       const extra = additional.length
         ? `<section class="additional-limits" aria-label="Additional limits">${additional.map((window) => quotaCell(window, a, a.provider === "claude")).join("")}</section>`
         : "";
-      return `<article class="account-row"><div class="account-identity"><span class="account-name" title="${esc(mask(a.name))}">${esc(mask(a.name))}</span><div class="account-meta"><span>${esc(a.quota?.plan || a.plan || pName(a.provider))}</span>${a.disabled ? '<span class="paused-badge">Paused</span>' : next === a.id ? '<span class="next-badge">Next for new sessions</span>' : ""}${a.quotaError ? `<span class="error" title="${esc(a.quotaError)}">${a.quota ? "Using cached quota" : "Quota unavailable"}</span>` : ""}</div>${accountResets(a)}</div>${quotaCell(weekly, a)}${quotaCell(short, a)}${extra}<button class="button quiet" data-action="${manage ? "toggle-account" : "refresh"}" data-id="${esc(a.id)}" ${busy ? "disabled" : ""}>${manage ? (a.disabled ? "Resume" : "Pause") : "↻ Refresh quota"}</button></article>`;
+      return `<article class="account-row"><div class="account-identity"><span class="account-name" title="${esc(mask(a.name))}">${esc(mask(a.name))}</span><div class="account-meta"><span>${esc(a.quota?.plan || a.plan || pName(a.provider))}</span>${a.disabled ? '<span class="paused-badge">Paused</span>' : next === a.id && !activeRoutingCooldowns(a).some(({ scope }) => scope === "credential") ? '<span class="next-badge">Next for new sessions</span>' : ""}${a.quotaError ? `<span class="error" title="${esc(a.quotaError)}">${a.quota ? "Using cached quota" : "Quota unavailable"}</span>` : ""}</div>${accountResets(a)}${routingCooldownDetails(a)}</div>${quotaCell(weekly, a)}${quotaCell(short, a)}${extra}<button class="button quiet" data-action="${manage ? "toggle-account" : "refresh"}" data-id="${esc(a.id)}" ${busy ? "disabled" : ""}>${manage ? (a.disabled ? "Resume" : "Pause") : "↻ Refresh quota"}</button></article>`;
     })
     .join("")}</div>`;
 }
@@ -746,6 +763,35 @@ main.addEventListener("click", (e) =>
         });
         yield* load();
         toast(account.disabled ? "Account resumed" : "Account paused");
+      }
+      if (action === "clear-cooldown") {
+        const account = state.accounts.find((a) => a.id === button.dataset.id);
+        if (
+          busy ||
+          !account ||
+          !confirm(
+            `Clear the local routing cooldown for ${mask(account.name)}? Claude’s limits still apply. This uses no quota reset credits.`,
+          )
+        )
+          return;
+        busy = true;
+        render();
+        yield* api("account/cooldown/reset", JsonObject, {
+          method: "POST",
+          body: { id: account.id },
+        }).pipe(
+          Effect.tap(() => Effect.sync(() => toast("Local cooldown cleared"))),
+          Effect.ensuring(
+            load(false).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  busy = false;
+                  render();
+                }),
+              ),
+            ),
+          ),
+        );
       }
       if (action === "scheduler") {
         yield* api("settings", JsonObject, {
