@@ -10,6 +10,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { restoreProxyReset } from "../src/claude-compat.ts";
 
 test(
   "tailnet dashboard opens without login while inference stays authenticated",
@@ -23,6 +24,7 @@ test(
       }> = [],
       sockets = new Set<import("node:stream").Duplex>();
     let usableQuota = false;
+    let retryAfter: string | undefined;
     const engine = http.createServer(async (req, res) => {
       let raw = "";
       for await (const chunk of req) raw += chunk;
@@ -125,12 +127,16 @@ test(
             }),
           );
       } else if (path === "/v1/messages") {
+        if (retryAfter !== undefined) res.setHeader("Retry-After", retryAfter);
         res.writeHead(429);
         res.end(
           JSON.stringify({
             error: {
               type: "rate_limit_error",
-              message: "All credentials cooling down",
+              message:
+                retryAfter === "28"
+                  ? "All credentials cooling down (reset after 28s)"
+                  : "All credentials cooling down",
             },
           }),
         );
@@ -324,6 +330,48 @@ test(
       (await unknown.json()).error.message,
       "All credentials cooling down",
     );
+    const requestClaude = () =>
+      fetch(base + "/claude/v1/messages", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-api" },
+        body: JSON.stringify({ model: "claude-opus-5-5" }),
+      });
+    // Even a cached exhausted week cannot override the engine's retry.
+    retryAfter = "28";
+    const before = Date.now();
+    const cooling = await requestClaude();
+    const { error } = await cooling.json();
+    assert.equal(cooling.status, 429);
+    assert.equal(cooling.headers.get("retry-after"), "28");
+    assert.equal(cooling.headers.get("x-ratelimit-reset"), error.resets_at);
+    assert.equal(
+      cooling.headers.get("anthropic-ratelimit-unified-status"),
+      null,
+    );
+    assert.match(error.message, /reset after 28s/);
+    const retryAt = Date.parse(error.resets_at);
+    assert.ok(retryAt >= before + 28000 && retryAt <= Date.now() + 28000);
+    assert.partialDeepStrictEqual(
+      restoreProxyReset({
+        type: "assistant",
+        error: "rate_limit",
+        message: { content: [{ type: "text", text: error.message }] },
+      }),
+      { api_error_params: { rate_limit_info: { resetsAt: retryAt / 1000 } } },
+    );
+    retryAfter = new Date(Date.now() + 60000).toUTCString();
+    const dated = await requestClaude();
+    assert.equal(dated.headers.get("retry-after"), retryAfter);
+    assert.equal(
+      Date.parse((await dated.json()).error.resets_at),
+      Date.parse(retryAfter),
+    );
+    for (retryAfter of ["0", "invalid", "99999999999999999"]) {
+      const passthrough = await requestClaude();
+      assert.equal(passthrough.headers.get("retry-after"), retryAfter);
+      assert.equal((await passthrough.json()).error.resets_at, undefined);
+    }
+    retryAfter = undefined;
     usableQuota = true;
     assert.equal(
       (
@@ -336,6 +384,12 @@ test(
       200,
     );
     const usableState = await readDashboard(await fetch(base + "/api/state"));
+    const unconfirmed = await requestClaude();
+    assert.equal(unconfirmed.headers.get("retry-after"), null);
+    assert.equal(
+      (await unconfirmed.json()).error.message,
+      "All credentials cooling down",
+    );
     assert.equal(usableState.schedulerError, null);
     assert.deepEqual(
       usableState.ranks.map((r) => r.id),

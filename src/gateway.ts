@@ -33,6 +33,21 @@ function requestModel(body: string): string | undefined {
     return /"model"\s*:\s*"([^"\\]{1,200})"/.exec(body.slice(0, 65536))?.[1];
   }
 }
+// The engine includes its routing backoff in Retry-After. T3 needs the same
+// deadline as an absolute timestamp, even when the quota snapshot is stale.
+function claudeRetryAt(value: string) {
+  const now = Date.now();
+  // HTTP dates start with a weekday. Avoid Date.parse treating a signed
+  // or fractional delay as a calendar date.
+  const deadline = new Date(
+    /^\d+$/.test(value)
+      ? now + Number(value) * 1000
+      : /^[A-Za-z]{3,9}[, ]/.test(value)
+        ? Date.parse(value)
+        : NaN,
+  );
+  return deadline.getTime() > now ? deadline.toISOString() : undefined;
+}
 const parseObject = (bytes: Buffer) =>
   Schema.decodeUnknownEffect(Schema.fromJsonString(JsonObject))(
     bytes.toString(),
@@ -346,11 +361,16 @@ export const makeGateway = Effect.gen(function* () {
           const family =
             modelProvider(model) ??
             (path.startsWith("/v1/responses") ? "codex" : null);
+          const retryAfter =
+            family === "claude" ? response.headers["retry-after"] : undefined;
           const resetInfo =
-            family === "claude" && model
+            family === "claude" && model && retryAfter === undefined
               ? nearestResetInfo((yield* app.snapshot).accounts, model)
               : null;
-          const reset = resetInfo?.resetsAt;
+          const reset =
+            retryAfter === undefined
+              ? resetInfo?.resetsAt
+              : claudeRetryAt(retryAfter);
           if (family === "codex" || reset) {
             const bytes = yield* readBounded(response);
             const payload = yield* parseObject(bytes).pipe(
@@ -382,11 +402,11 @@ export const makeGateway = Effect.gen(function* () {
                 message: `${error.message} Nearest Claude account reset: ${reset}.`,
                 resets_at: reset,
               };
-              outputHeaders["retry-after"] = String(
+              outputHeaders["retry-after"] ??= String(
                 Math.max(1, Math.ceil((Date.parse(reset) - Date.now()) / 1000)),
               );
               outputHeaders["x-ratelimit-reset"] = reset;
-              if (resetInfo.rateLimitType) {
+              if (resetInfo?.rateLimitType) {
                 outputHeaders["anthropic-ratelimit-unified-status"] =
                   "rejected";
                 outputHeaders["anthropic-ratelimit-unified-reset"] = String(
