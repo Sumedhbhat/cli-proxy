@@ -286,7 +286,7 @@ export function modelProvider(model: unknown): "claude" | "codex" | null {
 
 // Claude reset timestamps remain useful during quota outages even after the
 // utilization snapshot goes stale. Reuse only provider-reported future resets;
-// local timers still cannot confirm replenishment.
+// a routine renewal of a window with capacity is not a retry deadline.
 export function nearestResetInfo(
   accounts: ReadonlyArray<RankedAccount>,
   model: string,
@@ -319,6 +319,7 @@ export function nearestResetInfo(
           })
         : quota.windows;
     const blocked = windows.filter((w) => w.remaining <= 0);
+    if (provider === "claude" && !blocked.length) return [];
     const relevant = blocked.length
       ? blocked
       : windows.filter((w) => Date.parse(w.resetsAt ?? "") > now);

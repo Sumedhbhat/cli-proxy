@@ -45,6 +45,20 @@ test("reset selection separates providers and waits for all exhausted windows", 
   assert.equal(nearestReset(accounts, "claude-opus-5-5", now + 180001), null);
 });
 
+test("a passed five-hour reset cannot promote a healthy week to a cooldown", () => {
+  const now = Date.parse("2026-12-13T09:30:02.590Z");
+  const account = {
+    id: "claude",
+    name: "claude.json",
+    provider: "claude",
+    quota: normalizeQuota("claude", {
+      five_hour: { utilization: 99, resets_at: "2026-12-13T09:29:59.591Z" },
+      seven_day: { utilization: 62, resets_at: "2026-12-14T04:00:00.591Z" },
+    }),
+  };
+  assert.equal(nearestReset([account], "claude-opus-5-5", now), null);
+});
+
 test("cached Claude resets outlive quota freshness without refreshing utilization", () => {
   const now = Date.now();
   const quota = {
