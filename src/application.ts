@@ -10,6 +10,8 @@ import { codexUsageLimit } from "./codex-limit.ts";
 import {
   hasRecoverableCooldown,
   hasReportedClaudeQuota,
+  quotaReplenished,
+  sameCooldown,
 } from "./routing-cooldown.ts";
 import { EngineError, InputError, message, record } from "./domain.ts";
 import type { Account, DashboardState, Event, JsonObject } from "./domain.ts";
@@ -113,6 +115,95 @@ export const makeApplication = Effect.gen(function* () {
       }
     }
   });
+  const inactive = () =>
+    new InputError({
+      status: 409,
+      message:
+        "No eligible local quota cooldown for this account. Refresh quota and try again.",
+    });
+
+  // Both callers hold the mutation permit. Use the successful provider read
+  // directly: a second, immediate usage request can itself be rate limited.
+  const resetVerifiedCooldown = Effect.fn("Application.resetVerifiedCooldown")(
+    function* (account: Account) {
+      if (account.quotaError !== null || !hasReportedClaudeQuota(account))
+        return yield* new InputError({
+          status: 409,
+          message:
+            "Claude must report remaining short-window and weekly quota to clear the local cooldown.",
+        });
+      const [current, other] = (yield* engine.accounts()).filter(
+        (a) => a.id === account.id,
+      );
+      if (!current || other || !sameCooldown(account, current))
+        return yield* inactive();
+      yield* invalidateRefreshCoverage;
+      const result = record(
+        yield* engine.request("routing/cooldown/reset", {
+          version: "v8",
+          method: "POST",
+          body: { auth_index: current.id },
+        }),
+      );
+      if (result.status !== "ok" || result.auth_index !== current.id)
+        return yield* new EngineError({
+          message: "Unexpected routing cooldown reset response",
+        });
+
+      yield* log(
+        "routing",
+        "Cleared local routing cooldown for one Claude credential",
+      );
+      return { ...account, routingCooldowns: [], cooldownCheckPending: false };
+    },
+  );
+  const verifyQuota = (
+    account: Account,
+    pending = account.cooldownCheckPending,
+  ) =>
+    engine.quota(account).pipe(
+      Effect.map((quota): Account => ({
+        ...account,
+        quota,
+        quotaError: null,
+        cooldownCheckPending: false,
+      })),
+      Effect.catch((error) =>
+        Effect.succeed({
+          ...account,
+          quotaError: message(error),
+          cooldownCheckPending: pending,
+        }),
+      ),
+    );
+  const refreshQuota = Effect.fn("Application.refreshQuota")(function* (
+    account: Account,
+  ) {
+    const verified = yield* verifyQuota(account);
+    if (
+      verified.quotaError !== null ||
+      !verified.quota ||
+      !hasRecoverableCooldown(verified)
+    )
+      return verified;
+    const shouldClear =
+      account.cooldownCheckPending ||
+      quotaReplenished(account.quota, verified.quota);
+    if (!shouldClear || !hasReportedClaudeQuota(verified)) return verified;
+    return yield* resetVerifiedCooldown(verified).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          yield* log("error", "Local cooldown recovery skipped", {
+            detail: message(error),
+          });
+          return {
+            ...verified,
+            cooldownCheckPending: error._tag === "EngineError",
+          };
+        }),
+      ),
+    );
+  });
   const refreshOnce = Effect.fn("Application.refreshOnce")(function* (
     accountID?: string,
   ) {
@@ -137,11 +228,16 @@ export const makeApplication = Effect.gen(function* () {
       { concurrency: 2 },
     );
     const routing = record(record(configuration).routing);
-    const accounts = latest.map((a) => ({
-      ...a,
-      quota: previous.get(a.id)?.quota ?? null,
-      quotaError: previous.get(a.id)?.quotaError ?? null,
-    }));
+    const accounts = latest.map((a) => {
+      const prior = previous.get(a.id);
+      return {
+        ...a,
+        quota: prior?.quota ?? null,
+        quotaError: prior?.quotaError ?? null,
+        cooldownCheckPending:
+          !!prior?.cooldownCheckPending && sameCooldown(prior, a),
+      };
+    });
     yield* update((s) => ({
       ...s,
       accounts,
@@ -158,12 +254,7 @@ export const makeApplication = Effect.gen(function* () {
       (a) =>
         a.disabled || (accountID && a.id !== accountID)
           ? Effect.succeed(a)
-          : engine.quota(a).pipe(
-              Effect.map((quota) => ({ ...a, quota, quotaError: null })),
-              Effect.catch((error) =>
-                Effect.succeed({ ...a, quotaError: message(error) }),
-              ),
-            ),
+          : refreshQuota(a),
       { concurrency: 3 },
     );
     if (config.dataDir && !config.demo)
@@ -288,11 +379,6 @@ export const makeApplication = Effect.gen(function* () {
       Effect.gen(function* () {
         const s = yield* Ref.get(state);
         const [account, duplicate] = s.accounts.filter((a) => a.id === id);
-        const inactive = new InputError({
-          status: 409,
-          message:
-            "No eligible local quota cooldown for this account. Refresh quota and try again.",
-        });
         if (
           config.demo ||
           !s.connected ||
@@ -300,66 +386,26 @@ export const makeApplication = Effect.gen(function* () {
           duplicate ||
           !hasRecoverableCooldown(account)
         )
-          return yield* inactive;
+          return yield* inactive();
 
-        const quota = yield* engine.quota(account).pipe(
-          Effect.mapError(
-            () =>
-              new InputError({
-                status: 502,
-                message:
-                  "Could not verify current Claude quota. Refresh quota and try again.",
-              }),
-          ),
-        );
+        const verified = yield* verifyQuota(account, true);
         yield* update((s) => ({
           ...s,
-          accounts: s.accounts.map((a) =>
-            a.id === id ? { ...a, quota, quotaError: null } : a,
-          ),
+          accounts: s.accounts.map((a) => (a.id === id ? verified : a)),
         }));
-        if (!hasReportedClaudeQuota({ ...account, quota }))
-          return yield* new InputError({
-            status: 409,
-            message:
-              "Claude must report remaining short-window and weekly quota to clear the local cooldown.",
-          });
-
-        // Recheck after the upstream read so that stale dashboard data cannot authorize a reset.
-        const [current, other] = (yield* engine.accounts()).filter(
-          (a) => a.id === id,
-        );
-        if (
-          !current ||
-          other ||
-          current.name !== account.name ||
-          !hasRecoverableCooldown(current)
-        )
-          return yield* inactive;
-
-        yield* invalidateRefreshCoverage;
-        const result = record(
-          yield* engine.request("routing/cooldown/reset", {
-            version: "v8",
-            method: "POST",
-            body: { auth_index: current.id },
-          }),
-        );
-        if (result.status !== "ok" || result.auth_index !== current.id)
-          return yield* new EngineError({
-            message: "Unexpected routing cooldown reset response",
-          });
-
+        if (verified.quotaError !== null) {
+          yield* log(
+            "routing",
+            "Local cooldown unchanged. Waiting for Claude quota verification.",
+          );
+          return "pending" as const;
+        }
+        const cleared = yield* resetVerifiedCooldown(verified);
         yield* update((s) => ({
           ...s,
-          accounts: s.accounts.map((a) =>
-            a.id === id ? { ...a, routingCooldowns: [] } : a,
-          ),
+          accounts: s.accounts.map((a) => (a.id === id ? cleared : a)),
         }));
-        yield* log(
-          "routing",
-          "Cleared local routing cooldown for one Claude credential",
-        );
+        return "cleared" as const;
       }),
     );
   const importAccount = Effect.fn("Application.importAccount")(function* (

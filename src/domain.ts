@@ -46,6 +46,7 @@ export const Account = Schema.Struct({
   success: Schema.Number,
   failed: Schema.Number,
   routingCooldowns: Schema.optional(Schema.Array(RoutingCooldown)),
+  cooldownCheckPending: Schema.optional(Schema.Boolean),
   quota: Schema.NullOr(Quota),
   quotaError: Schema.NullOr(Schema.String),
 });

@@ -150,7 +150,9 @@ For each provider, healthy accounts with fresh quota receive descending prioriti
 
 The dashboard shows Claude's general weekly and five-hour quotas separately from any additional limits the provider reports. Additional limits appear automatically in both ledger and card views with their usage and reset details. An unreported limit has no placeholder.
 
-If Claude Code returns `model_cooldown` while the dashboard shows quota remaining, look for **Local routing cooldown** on the affected account. The row shows which models the engine is holding and when it will retry. Refresh that account's quota, then choose **Clear local cooldown** and confirm. The gateway verifies that Claude still reports quota remaining and that the account is still cooling down before clearing that credential's local routing state. This uses no provider reset credits. Claude can still reject requests that hit an upstream limit.
+After a Claude usage reset, the next successful quota refresh can clear a stale **Local routing cooldown** automatically. The gateway looks for an exhausted window regaining quota, an increase back to full quota across all windows, or an increase alongside a drop in unused resets. It requires a fresh response with both five-hour and weekly quota remaining, no exhausted additional windows, and an unchanged quota-only cooldown on the same credential. An unchanged positive balance alone never triggers automatic recovery.
+
+If the gateway missed the change, choose **Clear local cooldown** on the account. When Claude temporarily rejects the verification request, the dashboard shows that the cooldown is still active. The gateway retries verification during regular refreshes while the same cooldown remains. A restart discards pending manual requests. Clearing local routing state uses no provider reset credits. Claude can still reject requests that hit an upstream limit.
 
 Each additional Claude limit gets its own summary when at least one enabled account reports it. Only accounts reporting that limit are counted. Cached snapshots retain their label, and stale snapshots do not count toward the remaining total.
 
