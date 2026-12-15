@@ -326,5 +326,27 @@ test(
     replaceDuringCheck = false;
     await refresh();
     assert.equal(clears, 2);
+
+    // A new cooldown already present at the start of a refresh must not
+    // inherit the exhausted balance observed under the previous one.
+    for (const missedRead of [false, true]) {
+      shortUsed = 100;
+      await refresh();
+      newCooldown();
+      shortUsed = 0;
+      if (missedRead) {
+        throttled = true;
+        await refresh();
+        throttled = false;
+      }
+      const replacement = await refresh();
+      assert.equal(clears, 2);
+      assert.equal(
+        replacement.accounts[0].routingCooldowns?.[0].retryAt,
+        file.cooldowns[0].retry_at,
+      );
+    }
+    assert.equal((await clear()).status, 200);
+    assert.equal(clears, 3);
   },
 );

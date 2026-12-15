@@ -14,7 +14,13 @@ import {
   sameCooldown,
 } from "./routing-cooldown.ts";
 import { EngineError, InputError, message, record } from "./domain.ts";
-import type { Account, DashboardState, Event, JsonObject } from "./domain.ts";
+import type {
+  Account,
+  DashboardState,
+  Event,
+  JsonObject,
+  Quota,
+} from "./domain.ts";
 
 export const makeApplication = Effect.gen(function* () {
   const config = yield* AppConfig;
@@ -157,17 +163,25 @@ export const makeApplication = Effect.gen(function* () {
       return { ...account, routingCooldowns: [], cooldownCheckPending: false };
     },
   );
+  // A failed or skipped poll can carry an old quota into a new cooldown.
+  // Bind the observation to the snapshot itself. Disk cache has no such evidence.
+  const quotaObservations = new WeakMap<Quota, Account>();
   const verifyQuota = (
     account: Account,
     pending = account.cooldownCheckPending,
   ) =>
     engine.quota(account).pipe(
-      Effect.map((quota): Account => ({
-        ...account,
-        quota,
-        quotaError: null,
-        cooldownCheckPending: false,
-      })),
+      Effect.map((quota): Account => {
+        const verified = {
+          ...account,
+          quota,
+          quotaError: null,
+          cooldownCheckPending: false,
+        };
+        if (hasRecoverableCooldown(verified))
+          quotaObservations.set(quota, verified);
+        return verified;
+      }),
       Effect.catch((error) =>
         Effect.succeed({
           ...account,
@@ -186,9 +200,12 @@ export const makeApplication = Effect.gen(function* () {
       !hasRecoverableCooldown(verified)
     )
       return verified;
+    const baseline = account.quota && quotaObservations.get(account.quota);
     const shouldClear =
       account.cooldownCheckPending ||
-      quotaReplenished(account.quota, verified.quota);
+      (baseline &&
+        sameCooldown(baseline, verified) &&
+        quotaReplenished(baseline.quota, verified.quota));
     if (!shouldClear || !hasReportedClaudeQuota(verified)) return verified;
     return yield* resetVerifiedCooldown(verified).pipe(
       Effect.catch((error) =>
