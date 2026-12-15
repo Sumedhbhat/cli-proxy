@@ -179,8 +179,9 @@ export const serve = Effect.gen(function* () {
       }
       if (path === "/api/account/cooldown/reset" && req.method === "POST") {
         const { id } = yield* decodeBody(req, ClearCooldownInput);
-        yield* app.clearRoutingCooldown(id);
-        json(res, 200, { ok: true });
+        const result = yield* app.clearRoutingCooldown(id);
+        if (result === "pending") json(res, 202, { ok: true, pending: true });
+        else json(res, 200, { ok: true });
         return;
       }
       if (path === "/api/oauth/start" && req.method === "POST") {

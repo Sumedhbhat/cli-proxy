@@ -1,8 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { quotaReplenished } from "../src/routing-cooldown.ts";
+import { quota } from "./application-fixture.ts";
 import { dashboard as renderDashboard } from "./dashboard-fixture.ts";
 import { startGateway } from "./server-fixture.ts";
 import { dashboard } from "./test-helpers.ts";
+
+test("replenishment requires a balance increase with evidence of a reset", () => {
+  const before = { ...quota(45), availableResets: 3 };
+  assert.equal(quotaReplenished(null, quota(100)), false);
+  assert.equal(quotaReplenished(before, quota(100)), true);
+  assert.equal(quotaReplenished(quota(0), quota(96)), true);
+  assert.equal(quotaReplenished(before, quota(46)), false);
+  assert.equal(
+    quotaReplenished(before, { ...quota(45), availableResets: 2 }),
+    false,
+  );
+  assert.equal(
+    quotaReplenished(before, { ...quota(96), availableResets: 2 }),
+    true,
+  );
+});
 
 test(
   "Claude quota and local cooldown are visible together and recovery is scoped to one credential",
@@ -180,5 +198,155 @@ test(
       before.accounts.find((a) => a.id === "cooled")?.quota?.windows,
     );
     assert.deepEqual(unexpected, []);
+  },
+);
+
+test(
+  "Claude recovery uses one fresh quota read and never replays a clear against a new limit",
+  { timeout: 30000 },
+  async (t) => {
+    const file = {
+      name: "claude.json",
+      auth_index: "claude",
+      provider: "claude",
+      status: "error",
+      cooldowns: [
+        {
+          scope: "credential",
+          reason: "credential_quota",
+          retry_at: new Date(Date.now() + 3600000).toISOString(),
+        },
+      ],
+    };
+    let weeklyUsed = 55;
+    let shortUsed = 100;
+    let opusUsed = 0;
+    let throttled = false;
+    let replaceDuringCheck = false;
+    let reads = 0;
+    let clears = 0;
+    const newCooldown = () => {
+      file.cooldowns = [
+        {
+          scope: "credential",
+          reason: "credential_quota",
+          retry_at: new Date(Date.now() + (reads + 1) * 3600000).toISOString(),
+        },
+      ];
+    };
+    const { base } = await startGateway(t, async (req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      switch (req.url) {
+        case "/v0/management/auth-files":
+          return void res.end(JSON.stringify({ files: [file] }));
+        case "/v0/management/config":
+          return void res.end('{"routing":{}}');
+        case "/v0/management/api-call":
+          reads++;
+          if (replaceDuringCheck) newCooldown();
+          return void res.end(
+            JSON.stringify({
+              status_code: throttled ? 429 : 200,
+              body: {
+                five_hour: { utilization: shortUsed, resets_at: null },
+                seven_day: { utilization: weeklyUsed },
+                seven_day_opus: { utilization: opusUsed },
+              },
+            }),
+          );
+        case "/v8/management/routing/cooldown/reset":
+          assert.deepEqual(JSON.parse(raw), { auth_index: "claude" });
+          clears++;
+          file.cooldowns = [];
+          return void res.end('{"status":"ok","auth_index":"claude"}');
+        default:
+          res.writeHead(404).end("{}");
+      }
+    });
+    const refresh = async () => {
+      const r = await fetch(base + "/api/refresh", { method: "POST" });
+      assert.deepEqual(await r.json(), { ok: true, error: null });
+      return dashboard(await fetch(base + "/api/state"));
+    };
+    const clear = () =>
+      fetch(base + "/api/account/cooldown/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: "claude" }),
+      });
+    await refresh();
+    throttled = true;
+    shortUsed = weeklyUsed = 0;
+    await refresh();
+    assert.equal(clears, 0);
+    throttled = false;
+    const before = reads;
+    assert.deepEqual((await refresh()).accounts[0].routingCooldowns, []);
+    assert.equal(reads, before + 1);
+    assert.equal(clears, 1);
+
+    // A later upstream refusal with the same healthy balance must stick.
+    newCooldown();
+    await refresh();
+    assert.equal(clears, 1);
+    throttled = true;
+    const queued = await clear();
+    assert.equal(queued.status, 202);
+    assert.deepEqual(await queued.json(), { ok: true, pending: true });
+    const pending = await refresh();
+    assert.equal(pending.accounts[0].cooldownCheckPending, true);
+    const { main } = await renderDashboard(t, pending);
+    assert.match(main.innerHTML, /Cooldown still active/);
+    assert.doesNotMatch(main.innerHTML, /Clear local cooldown/);
+    assert.equal(clears, 1);
+    throttled = false;
+    assert.equal((await refresh()).accounts[0].cooldownCheckPending, false);
+    assert.equal(clears, 2);
+
+    newCooldown();
+    await refresh();
+    throttled = true;
+    assert.equal((await clear()).status, 202);
+    newCooldown();
+    throttled = false;
+    await refresh();
+    assert.equal(clears, 2);
+
+    shortUsed = 100;
+    await refresh();
+    shortUsed = 0;
+    opusUsed = 100;
+    await refresh();
+    assert.equal(clears, 2);
+    opusUsed = 0;
+    replaceDuringCheck = true;
+    await refresh();
+    replaceDuringCheck = false;
+    await refresh();
+    assert.equal(clears, 2);
+
+    // A new cooldown already present at the start of a refresh must not
+    // inherit the exhausted balance observed under the previous one.
+    for (const missedRead of [false, true]) {
+      shortUsed = 100;
+      await refresh();
+      newCooldown();
+      shortUsed = 0;
+      if (missedRead) {
+        throttled = true;
+        await refresh();
+        throttled = false;
+      }
+      const replacement = await refresh();
+      assert.equal(clears, 2);
+      assert.equal(
+        replacement.accounts[0].routingCooldowns?.[0].retryAt,
+        file.cooldowns[0].retry_at,
+      );
+    }
+    assert.equal((await clear()).status, 200);
+    assert.equal(clears, 3);
   },
 );

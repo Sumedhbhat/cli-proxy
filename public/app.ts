@@ -354,8 +354,9 @@ function routingCooldownDetails(account: Account) {
     !state.demo &&
     state.connected &&
     quotaAvailable &&
+    !account.cooldownCheckPending &&
     hasRecoverableCooldown(account);
-  return `<div class="routing-cooldown"><strong>Local routing cooldown</strong>${cooldowns.map(({ scope, model, reason, retryAt }) => `<div>${esc(scope === "credential" ? "All models" : model || "Model")} · ${esc(reason.replaceAll("_", " "))} · until ${esc(date(retryAt))}</div>`).join("")}${quotaAvailable ? "<div>Claude reports quota remaining.</div>" : ""}${canClear ? `<button class="button small" data-action="clear-cooldown" data-id="${esc(account.id)}" ${busy ? "disabled" : ""}>Clear local cooldown</button>` : ""}</div>`;
+  return `<div class="routing-cooldown"><strong>Local routing cooldown</strong>${cooldowns.map(({ scope, model, reason, retryAt }) => `<div>${esc(scope === "credential" ? "All models" : model || "Model")} · ${esc(reason.replaceAll("_", " "))} · until ${esc(date(retryAt))}</div>`).join("")}${account.cooldownCheckPending ? "<div>Cooldown still active. Will retry after Claude verifies quota.</div>" : quotaAvailable ? "<div>Claude reports quota remaining.</div>" : ""}${canClear ? `<button class="button small" data-action="clear-cooldown" data-id="${esc(account.id)}" ${busy ? "disabled" : ""}>Clear local cooldown</button>` : ""}</div>`;
 }
 function rows(accounts: ReadonlyArray<Account>, manage = false) {
   const limits = accounts.map((account) => ({
@@ -780,7 +781,15 @@ main.addEventListener("click", (e) =>
           method: "POST",
           body: { id: account.id },
         }).pipe(
-          Effect.tap(() => Effect.sync(() => toast("Local cooldown cleared"))),
+          Effect.tap((result) =>
+            Effect.sync(() =>
+              toast(
+                result.pending
+                  ? "Cooldown still active. Quota check queued for the next refresh."
+                  : "Local cooldown cleared",
+              ),
+            ),
+          ),
           Effect.ensuring(
             load(false).pipe(
               Effect.andThen(
